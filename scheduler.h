@@ -33,7 +33,6 @@ typedef enum {
     TASK_ENDED
 } TaskState;
 
-// One client request, built by the client thread, owned by the scheduler while queued
 typedef struct Task
 {
     unsigned int id;
