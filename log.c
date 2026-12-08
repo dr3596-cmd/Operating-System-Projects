@@ -54,11 +54,31 @@ void log_event(const ClientInfo *client, const char *tag, const char *format, ..
     pthread_mutex_unlock(&log_mutex);
 }
 
+static const char *state_color(const char *state) //picks ANSI color for a task state word
+{
+    if (strcmp(state,"created")==0) 
+        return "\033[94m"; //blue
+    if (strcmp(state,"started")==0 || strcmp(state, "running") == 0) 
+        return "\033[92m"; //green
+    if (strcmp(state,"waiting")==0) 
+        return "\033[93m"; //yellow
+    if (strcmp(state,"ended")==0)   
+        return "\033[91m"; //red
+    return ""; //unknown state = no colour
+}
+
+void log_banner(void) { //print startup banner once
+    pthread_mutex_lock(&log_mutex); //prevent mixing w other output
+    fputs("-------------------------\n| Hello, Server Started |\n-------------------------\n", stdout);
+    fflush(stdout); //flush so fork doesnt copy unflushed text
+    pthread_mutex_unlock(&log_mutex);
+}
+
 void log_client_connected(const ClientInfo *client) //prints connection msg. thread num = client num
 {
     pthread_mutex_lock(&log_mutex);
 
-    fprintf(stdout, "[INFO] Client #%u connected from %s:%u. Assigned to Thread-%u.\n",client->id,client->ip,client->port,client->id);
+    printf("[%u]<<< client connected\n", client->id);
     fflush(stdout);
 
     pthread_mutex_unlock(&log_mutex);
@@ -68,9 +88,33 @@ void log_client_disconnected(const ClientInfo *client) //prints disconnection ms
 {
     pthread_mutex_lock(&log_mutex);
 
-    fprintf(stdout, "[INFO] Client #%u disconnected.\n", client->id);
+    printf("[%u]<<< client disconnected\n", client->id);
     fflush(stdout);
 
+    pthread_mutex_unlock(&log_mutex);
+}
+
+void log_client_command(const ClientInfo *client, const char *cmd) //request line: [5]>>> ./demo 12
+{
+    pthread_mutex_lock(&log_mutex);
+    printf("[%u]>>> %s\n", client->id, cmd);
+    fflush(stdout);
+    pthread_mutex_unlock(&log_mutex);
+}
+
+void log_task_state(unsigned int id, const char *state, int secs) //state line: (5)--- running (9)
+{
+    pthread_mutex_lock(&log_mutex);
+    printf("(%u)--- %s%s\033[0m (%d)\n", id, state_color(state),state,secs); //state word is colorured
+    fflush(stdout);
+    pthread_mutex_unlock(&log_mutex);
+}
+
+void log_bytes_sent(const ClientInfo *client, size_t n) //output size line: [5]<<< 44 bytes sent
+{
+    pthread_mutex_lock(&log_mutex);
+    printf("[%u]<<< %zu bytes sent\n", client->id, n);
+    fflush(stdout);
     pthread_mutex_unlock(&log_mutex);
 }
 
