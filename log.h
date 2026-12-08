@@ -50,9 +50,6 @@ void log_banner(void);
 //[5]>>> pwd   (log a cmd as received)
 void log_client_command(const ClientInfo *c, const char *cmd);
 
-//(5)--- created (12)     (log a task state change in color. secs is the est/remaining time in secs, or -1 for shell cmds)
-void log_task_state(unsigned int id, const char *state, int secs);
-
 //[5]<<< 44 bytes sent    (log how many bytes were sent to client for a task)
 void log_bytes_sent(const ClientInfo *c, size_t n);  
 

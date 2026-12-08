@@ -11,7 +11,6 @@
 
 #include "parser.h"
 #include "protocol.h"
-//#include "remote_executor.h"
 #include "log.h" //clinet info and all server log printing done here
 #include "client_session.h"
 #include "scheduler.h"

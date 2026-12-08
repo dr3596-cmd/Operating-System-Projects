@@ -268,10 +268,3 @@ void task_kill(pid_t pid)
     //called before task_reap() (an unreaped child keeps its pid from being reused)
     kill(-pid,SIGKILL);
 }
-
-int task_estimate_seconds(const Task *task)
-{
-    if (task->type ==TASK_COMMAND) 
-        return SHELL_NO_ESTIMATE;
-    return (int)((task->burst_ms+999)/1000); //round up to whole secs
-}

@@ -25,14 +25,5 @@ int task_reap(pid_t pid);
 //kills the whole process group (works on stopped processes) (called before task_reap)
 void task_kill(pid_t pid);
 
-//estimate shown in the log: seconds for programs, SHELL_NO_ESTIMATE for shell cmds
-int task_estimate_seconds(const Task *task);
-
-
-//parse & execute 1 complete cmd
-//returns: 0 if request handled, 1 if exit cmd, -1 if execution-wrapper or output handling failure
-int execute_remote_command(const char *command, const ClientInfo *client);
-
-
 
 #endif

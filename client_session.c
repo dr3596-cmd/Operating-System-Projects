@@ -62,7 +62,6 @@ void *client_session(void *arg)
             free(task);
             continue;
         }
-        log_task_state(task->id, "created", task_estimate_seconds(task));
 
         //hand task to scheduler. it will SIGCONT the process when the task is selected
         if (scheduler_submit(task) == -1) {
@@ -98,7 +97,6 @@ void *client_session(void *arg)
 
         //scheduler logs the NEXT task's "running" line as soon as scheduler_task_done() wakes it, so our lines must already be printed
         log_bytes_sent(client_info, sent+1); //+1 counts the blank separator line the client prints after the output
-        log_task_state(task->id, "ended", task->type == TASK_PROGRAM ? 0 : -1);
         scheduler_task_done(task); //tell the scheduler this task finished
         scheduler_wait_complete(task); //wait until its done with the Task
         free(task);
