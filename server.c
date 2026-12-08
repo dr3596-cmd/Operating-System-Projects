@@ -11,63 +11,11 @@
 
 #include "parser.h"
 #include "protocol.h"
-#include "remote_executor.h"
+//#include "remote_executor.h"
 #include "log.h" //clinet info and all server log printing done here
+#include "client_session.h"
+#include "scheduler.h"
 
-// Function executed by each thread to handle communication with multiple clients
-
-void* Threadfunction(void *arg)
-{
-    ClientInfo *client_info = (ClientInfo *)arg; 
-    int client_socket = client_info->socket;
-    char command[MAX_SIZE]; // Buffer to store incoming messages from the client
-
-    while (1)
-    {
-        int received = receive_command(client_socket, command, sizeof(command)); //receive compelte cmd
-
-        if (received==0) {
-            //printf("[INFO] Client disconnected.\n");
-            break;
-        }
-        if (received==-1) { //end sesh after failure
-            log_failure(client_info, "Command reception failed", errno);
-            break;
-        }
-
-        log_event(client_info, "RECEIVED", "Received command: \"%s\"",command);
-
-        if(strcmp(command, "exit")==0){
-            log_event(client_info, "INFO", "Client requested disconnect. Closing connection.");
-            break; //end only this client's session and keep accepting other clients
-        }
-
-        log_event(client_info, "EXECUTING", "Executing command: \"%s\"",command);
-
-        int result = execute_remote_command(command, client_info);
-
-        if (result==-1) {
-            log_failure(client_info, "Execution or output transfer failed", errno);
-            break;
-        }
-        if (result==1){ // parser itself reported exit
-            log_event(client_info, "INFO", "Client requested disconnect. Closing connection.");
-            break;
-        }
-
-        if (send_marker(client_socket) == -1) { //all output has been forwarded.
-            log_failure(client_info, "Execution or output transfer failed", errno);
-            break;
-        }
-    }
-
-    log_client_disconnected(client_info);
-    close(client_socket); //release this client's socket; the server keeps running
-    free(client_info); // free this client's details
-    return NULL;
-
-
-}
 
 int main(void) //multithreaded TCP server; one thread per connected client
 {
@@ -112,7 +60,12 @@ int main(void) //multithreaded TCP server; one thread per connected client
         return EXIT_FAILURE;
     }
 
-    log_event(NULL, "INFO", "Server started, waiting for client connections...");
+    log_banner(); //startup banner
+
+    if (scheduler_start()==-1) { //start the single scheduler thread before accepting clients so submitted tasks are served @ once
+        close(server_socket);
+        return EXIT_FAILURE;
+    }
 
     struct sockaddr_in client_address;
     //setting length of the client address structure 
@@ -154,7 +107,7 @@ int main(void) //multithreaded TCP server; one thread per connected client
         //we need to continue listening to multiple clients
         pthread_t thread; //Declare a thread identifier 
 
-        int thread_error = pthread_create(&thread, NULL, Threadfunction, client_info);//start a new thread and pass the client's socket
+        int thread_error = pthread_create(&thread, NULL, client_session, client_info);//start a new thread and pass the client's socket
 
         if (thread_error != 0)
         {
