@@ -5,8 +5,10 @@
 #include <string.h> //strlen(), memcpy()
 #include <sys/types.h> //pid_t, ssize_t
 #include <sys/wait.h> //waitpid(), child-status macros
+#include <sys/socket.h>
 #include <unistd.h> //pipe(), fork(), dup2(), read(), close(), _exit()
 #include <signal.h> //signal(), SIGPIPE, SIG_DFL
+#include <poll.h>
 
 #include "parser.h"
 #include "executor.h"
@@ -15,20 +17,7 @@
 
 //worker's outcomes
 #define WORKER_COMPLETE 0
-#define WORKER_EXIT_REQUESTED 10
 #define WORKER_FAILED 20
-
-
-typedef struct{
-    char *data; //collected output
-    size_t length; //bytes stored in data
-    int started; //check if any output is received
-    int error_mode; //was the output an error
-}Outputlog;
-
-static int send_command_output(int client_socket, const char *buffer, size_t byte_count) { //send 1 chunk of captured stdout/stderr to client
-    return send_chunk(client_socket, buffer, byte_count);
-}
 
 static void finish_worker(int exit_code) //finish worker w/o running inherited parent exit handlers
 {
@@ -43,9 +32,9 @@ static void finish_worker(int exit_code) //finish worker w/o running inherited p
     _exit(exit_code); //doesnt flush stdio, so we flush before
 }
 
-static void run_command_worker(const char *command, int capture_read, int capture_write, int client_socket) { //run parsing & execution in worker. called after fork() in child
+static void prepare_worker_io(int capture_read, int capture_write) //child-side setup shared by commands and programs --send stdout & stderr into captured pipe, give stdin /dev/null, and close every other inherited descriptor
+{
     close(capture_read); //worker writes captured output, doesnt read the pipe
-    close(client_socket); //only supervising process sends responses
 
     if (dup2(capture_write, STDOUT_FILENO)==-1) { //connect normal command output to the capture pipe
         perror("Worker: stdout redirection failed");
@@ -90,6 +79,11 @@ static void run_command_worker(const char *command, int capture_read, int captur
         close(fd);
     }
 
+}
+
+
+static void run_command_worker(const char *command) //run parsing & execution in worker. called after fork() in child
+{
     char line[MAX_SIZE];
     memcpy(line, command, strlen(command) + 1); //work on copy cuz find_pipes() modifies the line when splitting pipelines
 
@@ -121,196 +115,163 @@ static void run_command_worker(const char *command, int capture_read, int captur
     finish_worker(WORKER_COMPLETE);
 }
 
-static void log_output_chunk(Outputlog *output_log, const char *buffer, size_t count){
-    if(!output_log->started)
-    {
-        output_log->started = 1;
+static void run_program_worker(const char *command) //replaces this process with the requested program. only rets by exiting on failure
+{
+    char line[MAX_SIZE];
+    char *argv[MAX_SIZE];
+    char *save = NULL;
+    int argc = 0;
 
-        if (strstr(buffer, "Command not found") != NULL)
-        {
-            output_log->error_mode = 1;
-        }
+    memcpy(line, command, strlen(command)+1);
+    for (char *t =strtok_r(line," \t",&save); t!=NULL && argc<MAX_SIZE-1; t=strtok_r(NULL," \t",&save)) {
+        argv[argc++]=t; //split on whitespace into an argv array. last slot stays free for NULL terminator
     }
+    argv[argc]=NULL;
+    if (argc==0) 
+        finish_worker(WORKER_FAILED);
 
-    char *grown = realloc(output_log->data, output_log->length + count);
-    if (grown == NULL)
-    {
-        return;
-    }
+    execv(argv[0],argv); //path contains '/', so no PATH search is needed
 
-    memcpy(grown + output_log->length, buffer, count);
-    output_log->data = grown;
-    output_log->length += count;
+    if (errno==ENOENT)  //execv only returns on failure. report it on stderr, which the pipe forwards to the client
+        fprintf(stderr, "Command not found: %s\n", argv[0]);
+    else 
+        fprintf(stderr, "Command execution failed: %s: %s\n", argv[0], strerror(errno));
+    finish_worker(WORKER_FAILED);
 }
 
-static void print_output_log(const char *command, const ClientInfo *client, Outputlog *output_log) 
+int task_spawn(Task *task, pid_t *pid_out, int *out_fd)
 {
-    if (!output_log->started) { //command produced no output; nothing to log
-        return;
-    }
-
-    if(output_log->error_mode)
-    {
-
-        log_error_response(client, command, output_log->data, output_log ->length);
-        return;
-    }
-
-    if(output_log->length == 0){
-        log_event(client, "OUTPUT", "Sending output to client:");
-        return;
-    }
-
-    char lastchr = output_log->data[output_log->length - 1];
-    size_t ending_length = (lastchr == '\n') ? 1 : 2;
-
-    char *grown = realloc(output_log->data, output_log->length + ending_length);
-
-    if(grown == NULL)
-    {
-        log_event_with_data(client, "OUTPUT", "Sending output to client:", output_log->data, output_log->length);
-        log_output_end(lastchr);
-        return;
-    }
-
-    output_log->data = grown;
-
-    if(ending_length == 2)
-    {
-        output_log->data[output_log->length++] = '\n';
-    }
-
-    output_log->data[output_log->length++] = '\n';
-
-    log_event_with_data(client, "OUTPUT","Sending output to client:", output_log->data, output_log->length);
-        
-
-}
-
-
-int execute_remote_command(const char *command, const ClientInfo *client)
-{
-    if (command==NULL || client==NULL || client->socket<=STDERR_FILENO) {
-        errno=EINVAL;
+    if (strlen(task->command)>=MAX_SIZE) { //must fit Phase 1 line buffer
+        errno=EMSGSIZE;
         return -1;
     }
 
-    int client_socket = client->socket;
-
-    if (strlen(command) >= MAX_SIZE) {//leave room for the terminating \0 in the Phase 1 line buffer
-        errno = EMSGSIZE;
-        return -1;
-    }
-
+    //hold the log lock around pipe+fork. no other thread can be mid-print when the child copies stdio & no other thread's fork can inherit our pipe's write end
     log_lock();
-
-    if (fflush(NULL) == EOF) { //flush parent output before fork
+    if (fflush(NULL)==EOF) { //flush so the child doesn't repeat buffered text
         log_unlock();
         return -1;
     }
 
-    int capture_pipe[2];
-
-    if (pipe(capture_pipe) == -1) {
+    int cap[2];
+    if (pipe(cap) == -1) {
+        int e=errno;
         log_unlock();
+        errno=e;
         return -1;
     }
 
-    pid_t worker_pid = fork();
-
-    if (worker_pid==-1) {
-        int saved_error = errno; //preserve the fork error while cleaning up pipe
-        close(capture_pipe[0]);
-        close(capture_pipe[1]);
+    pid_t pid = fork();
+    if (pid==-1) {
+        int e=errno; //keep the fork error across the cleanup calls
+        close(cap[0]);
+        close(cap[1]);
         log_unlock();
-        errno = saved_error;
+        errno=e;
         return -1;
     }
 
-    if (worker_pid==0) {
-        run_command_worker(command, capture_pipe[0], capture_pipe[1], client_socket); //child: parse and execute with redirected output
-        _exit(WORKER_FAILED); //worker func shouldnt return
+    if (pid==0) {
+        setpgid(0,0); //own process group: the scheduler signals -pgid
+        prepare_worker_io(cap[0],cap[1]); //redirect i/o & close inherited fds first
+        raise(SIGSTOP); //park here until the schedulers first SIGCONT
+        if (task->type == TASK_PROGRAM) 
+            run_program_worker(task->command);
+        else run_command_worker(task->command);
+        _exit(WORKER_FAILED);
     }
 
-    close(capture_pipe[1]); //parent: read only
-    log_unlock(); // other threads may print and fork again
+    close(cap[1]); //parent only reads: close the write end before unlocking
+    log_unlock();
+    setpgid(pid, pid); //also set from the parent (to avoid a race)
 
-    char buffer[4096+1]; //+1 so each chunk can be null-terminated for strstr()
-    Outputlog output_log = {0};
-    int saved_error = 0;
-
-
-    while (1) //drain output while worker runs
-    {
-        ssize_t bytes_read = read(capture_pipe[0], buffer, sizeof(buffer)-1);
-
-        if (bytes_read>0) {
-            if (saved_error==0) {
-                buffer[bytes_read] = '\0';
-                log_output_chunk(&output_log, buffer, (size_t)bytes_read);
-                
-                if (send_command_output(client_socket, buffer, (size_t)bytes_read)== -1) {
-                    if (errno!=0) {
-                        saved_error=errno;
-                    } else {
-                        saved_error=EIO;
-                    }
-                }
-            }
-        }
-        else if (bytes_read==0) { //all writers have closed the capture pipe
-            break;
-        } 
-        else {
-            if (errno==EINTR) {
-                continue; //signal interrupted read, retry
-            }
-
-            if (saved_error==0) {
-                saved_error=errno;
-            }
-
-            break;
+    //wait until child has actually stopped, so the scheduler can safely signal its group
+    int status;
+    while (waitpid(pid, &status, WUNTRACED) == -1) {
+        if (errno != EINTR) {
+            int e=errno;
+            close(cap[0]);
+            errno=e;
+            return -1;
         }
     }
-
-    close(capture_pipe[0]);
-
-    print_output_log(command, client, &output_log);
-    free(output_log.data);
-
-    int worker_status; //collect worker status, no zombies
-    pid_t waited;
-
-    do {
-        waited = waitpid(worker_pid, &worker_status, 0);
-    } 
-    while (waited==-1 && errno==EINTR);
-
-    if (waited==-1) {
+    if (!WIFSTOPPED(status)) { //child died during setup (it has been reaped)
+        close(cap[0]);
+        errno=EIO;
         return -1;
     }
 
-    if (saved_error != 0) {
-        errno = saved_error;
-        return -1;
-    }
-
-    if (!WIFEXITED(worker_status)) { //worker terminated abnormally
-        errno = EIO;
-        return -1;
-    }
-
-    int worker_exit_code = WEXITSTATUS(worker_status);
-
-    if (worker_exit_code==WORKER_EXIT_REQUESTED) {
-        return 1;
-    }
-
-    if (worker_exit_code != WORKER_COMPLETE) {
-        errno = EIO;
-        return -1;
-    }
-
+    task->pgid = pid; //group id == pid because the child is its group leader
+    *pid_out = pid;
+    *out_fd = cap[0];
     return 0;
+}
+
+int task_stream(const ClientInfo *client, int out_fd, size_t *bytes_sent)
+{
+    //watch two descriptors at once: output pipe (data to forward) and the client socket (becomes readable when the client closes it, even while the task is stopped in the queue)
+    struct pollfd fds[2] = { { out_fd, POLLIN, 0 }, { client->socket, POLLIN, 0 } };
+    char buffer[4096];
+
+    for (;;) {
+        if (poll(fds,2,-1) == -1) { //-1 timeout: sleep until something happens
+            if (errno==EINTR) 
+                continue;
+            return STREAM_ERROR;
+        }
+
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) { //socket event: either client closed or sent something
+            char probe;
+            ssize_t p = recv(client->socket, &probe, 1, MSG_PEEK | MSG_DONTWAIT); //MSG_PEEK looks at the next byte without consuming it, MSG_DONTWAIT makes it non-blocking
+            if (p==0) //orderly close by the client
+                return STREAM_CLIENT_GONE;
+            if (p<0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                return STREAM_CLIENT_GONE; //connection reset or failed
+            if (p>0)
+                fds[1].events=0; //client sent extra data --stop watching it so poll() doesnt spin
+        }
+
+        if (fds[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t n = read(out_fd,buffer, sizeof buffer);
+            if (n==0) 
+                return STREAM_DONE; //every writer closed the pipe =task finished
+            if (n<0) {
+                if (errno==EINTR) 
+                    continue;
+                return STREAM_ERROR;
+            }
+
+            if (send_chunk(client->socket, buffer, (size_t)n) == -1) { //forward this chunk immediately so client sees output as it is produced
+                return STREAM_CLIENT_GONE; //socket broken --treat as a disconnect
+            }
+            *bytes_sent += (size_t)n;
+        }
+    }
+}
+
+int task_reap(pid_t pid)
+{
+    int status;
+    pid_t waited;
+    do {
+        waited=waitpid(pid,&status,0); //collect the exit status so no zombie remains
+    } while (waited== -1 && errno==EINTR);
+
+    if (waited == -1 || !WIFEXITED(status)) 
+        return -1; //error or killed by a signal
+    return WEXITSTATUS(status);
+}
+
+void task_kill(pid_t pid)
+{
+    //negative pid signals the whole process group. SIGKILL also terminates stopped processes.
+    //called before task_reap() (an unreaped child keeps its pid from being reused)
+    kill(-pid,SIGKILL);
+}
+
+int task_estimate_seconds(const Task *task)
+{
+    if (task->type ==TASK_COMMAND) 
+        return SHELL_NO_ESTIMATE;
+    return (int)((task->burst_ms+999)/1000); //round up to whole secs
 }
