@@ -79,6 +79,21 @@ void *client_session(void *arg)
         int outcome=task_stream(client_info, out_fd, &sent);
         close(out_fd);
 
+        //anything other than a clean end = must stop the task & free everything it holds
+        if (outcome!=STREAM_DONE) {
+            scheduler_cancel_client(client_info->id); //drop this client's queued tasks, kill the running one
+            task_kill(pid); //also kills a stopped (queued) process group
+            task_reap(pid); //collect exit status --no zombie
+            scheduler_wait_complete(task); //wait until scheduler has released task
+            free(task);
+            if (outcome==STREAM_ERROR) { //local failure: report it and keep the session
+                log_failure(client_info, "Output transfer failed", errno);
+                reply_error(sock,"internal error");
+                continue;
+            }
+            break; //client is gone: end session
+        }
+
         int code = task_reap(pid); //collect worker's exit code
 
         //scheduler logs the NEXT task's "running" line as soon as scheduler_task_done() wakes it, so our lines must already be printed
