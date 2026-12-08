@@ -48,8 +48,6 @@ typedef struct Task
     int task_done;
     int task_cancelled;
 
-    int start_requested;
-
     struct Task *next; //next task in queue
 }Task;
 
@@ -58,10 +56,6 @@ typedef struct Task
 int scheduler_start(void);
 
 int scheduler_submit(Task *task);
-
-int scheduler_wait_start(Task *task);
-
-void scheduler_task_started(Task *task, pid_t pgid);
 
 void scheduler_task_done(Task *task);
 
