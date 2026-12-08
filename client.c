@@ -98,6 +98,8 @@ int main(void)
 		exit(EXIT_FAILURE);
 	}
 
+	printf("Connected to a server\n"); //once per client
+
 	//now that we have the connect, we either send or receive data
 	//since this is the client, we receive data
 
@@ -110,7 +112,7 @@ int main(void)
  
     while(1)
     {
-        printf("$ "); //client presents a prompt to the user
+        printf(">>> "); //client presents a prompt to the user
 		fflush(stdout);
 
         //fgets returns NULL on end of input (Ctrl + D). close this client only; the server keeps running
@@ -167,7 +169,7 @@ int main(void)
 		char first_word[MAX_SIZE];
 		char second_word[MAX_SIZE];
 		int word_count = sscanf(line, "%255s %255s", first_word, second_word);
-		int exit_sent = (word_count==1 && strcmp(first_word,"exit") == 0);
+		int exit_sent = (word_count>=1 && strcmp(first_word,"exit") == 0);
 
 		//check if the user entered the exit command; we check after sending it so the server also receives the command and 
 		//shuts down. Only "exit" alone counts a command to terminate the programs, other exit variations are considered as 
