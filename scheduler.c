@@ -4,8 +4,10 @@
 #include <signal.h> //SIGPIPE handling
 #include <pthread.h> //pthread_create(), pthread_detach()
 #include <time.h> //struct timespec
+#include <string.h> //strerror()
 
 #include "scheduler.h"
+#include "log.h" //log_lock()/log_unlock()
 
 
 //Scheduling constants
@@ -13,7 +15,18 @@
 #define FIRST_QUANTUM_MS 3000
 #define NEXT_QUANTUM_MS 7000
 #define NO_QUANTUM -1
+
+#define EXTRA_TIME 500
 #define SUMMARY_MAX 256 //maximum turn records per batch 
+
+//Log colors
+#define COLOR_CREATED   "\033[34m"   // blue
+#define COLOR_STARTED  "\033[32m"   // started / running; green
+#define COLOR_WAITING "\033[33m"   // yellow
+#define COLOR_ENDED    "\033[31m"   // red
+#define COLOR_SUMMARY  "\033[30;46m"   // summary line background
+#define COLOR_RESET  "\033[0m" 
+#define COLOR_RUNNING "\033[36m" //cyan
 
 typedef struct {
     Task *head;
@@ -28,7 +41,7 @@ typedef struct {
 }SummaryEntry;
 
 
-//Global variables
+//Global variables; all protected by scheduler_mutex
 static pthread_mutex_t scheduler_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t scheduler_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
@@ -51,11 +64,13 @@ static SummaryEntry entries[SUMMARY_MAX];
 static int summary_count = 0;
 static long long batch_start_ms = 0;
 static int batch_active = 0;
+static int batch_has_program = 0;
 
 // LOCK RULES:
 // lock : caller ; callermust already hold the scheduler mutex
 // lock : none ; the function touches no shared state (has only its arguments)
 
+static void *scheduler_loop(void *arg);
 // Scheduler Queue Management Functions
 
 // lock : caller
@@ -104,12 +119,12 @@ static int queue_remove(TaskQueue *queue, Task *task)
         prev -> next = current -> next;
     }
 
-    current->next == NULL;
-
     //if the removed task was the tail, update the tail
     if (queue -> tail == current){
         queue->tail = prev;
     }
+
+    current->next == NULL;
 
     //update the queue count
     queue->count--;
@@ -141,7 +156,7 @@ static Task *pick_next_task(const TaskQueue *queue, unsigned int last_programid)
         //Track the last run program as fallback
         else if (temp->type == TASK_PROGRAM)
         {
-            if (temp->pgid == last_programid)
+            if (temp->id == last_programid)
             {
                 fallback = temp;
             }
@@ -234,20 +249,20 @@ static long long now_ms(void)
 {
     struct timespec timer; 
     clock_gettime(CLOCK_MONOTONIC, &timer);
-    return tv_sec * 1000 + tv_nsec / 1000000;
+    return (long long)timer.tv_sec * 1000 + timer.tv_nsec / 1000000;
 
 }
 
 static void deadline_after (struct timespec *deadline, long long ms)
 {
     clock_gettime(CLOCK_REALTIME, deadline);
-    tv_sec = tv_sec + (ms / 1000);
-    tv_nsec = tv_nsec + ((ms % 1000)*1000000);
+    deadline->tv_sec = deadline->tv_sec + (ms / 1000);
+    deadline->tv_nsec = deadline->tv_nsec + ((ms % 1000)*1000000);
 
-    if (tv_nsec >= 1000000000)
+    if (deadline->tv_nsec >= 1000000000)
     {
-        tv_nsec = tv_nsec - 1000000000;
-        tv_sec = tv_sec + 1;
+        deadline->tv_nsec = deadline->tv_nsec - 1000000000;
+        deadline->tv_sec = deadline->tv_sec + 1;
     }
 
 }
@@ -264,7 +279,7 @@ static int remaining_sec (const Task *task)
         return 0;
     }
     //round up milliseconds to seconds 
-    return (int)(task->remaining_ms + 999) / 1000;
+    return (int)((task->remaining_ms + 999) / 1000);
 
 }
 
@@ -277,12 +292,26 @@ static int signal_task (const Task *task, int sig)
     }
 
     //SEND THE SIGNAL TO THE ENTIRE PROCESS GROUP 
-    int result = kill (-task->pgid, sig);
+    if(kill (-task->pgid, sig)==-1)
+    {
+        if(errno = ESRCH)
+        {
+            return 0;
+        }
+        return -1;
+    }
 
     // 0 = signal sent successfully, -1=error
-    return result;
+    return 0;
 
+}
 
+static void log_state(const Task *task, const char *color, const char *state)
+{
+    log_lock();
+    printf("(%u)--- %s%s%s (%d)\n",task->id, color, state, COLOR_RESET, remaining_sec(task));
+    fflush(stdout);
+    log_unlock();
 }
 
 static void summary_reset(long long start_ms)
@@ -290,6 +319,7 @@ static void summary_reset(long long start_ms)
     summary_count = 0;
     batch_start_ms = start_ms;
     batch_active = 1;
+    batch_has_program = 0;
 
 }
 static void summary_add (unsigned int task_id, long long at_ms)
@@ -300,32 +330,55 @@ static void summary_add (unsigned int task_id, long long at_ms)
     }
     entries[summary_count].task_id = task_id;
     //store the seconds since the batch started
-    entries[summary_count].at_sec = (at_ms - batch_start_ms) / 1000;
+    entries[summary_count].at_sec = (at_ms - batch_start_ms + 500) / 1000;
     summary_count++;  
 
 }
 static void summary_print(void)
 {
     //if there is nothing to print:
-    if(!batch_active || summary_count == 0){
+    if(!batch_active || summary_count == 0 || !batch_has_program){
+        summary_count = 0;
+        batch_active = 0;
         return;
     }
 
-    printf("\033[46m(0)]");
+    log_lock();
+    printf("%s0)",COLOR_SUMMARY);
+    
     for (int i=0; i<summary_count; i++)
     {
         printf("(-P%u,(%lld))", entries[i].task_id, entries[i].at_sec);
     }
 
-    printf("\033[0m\n");
+    printf("%s\n",COLOR_RESET);
 
     fflush(stdout);
+    log_unlock();
     //reset the summary for the next batch
     summary_count = 0;
     batch_active = 0;
 
 }
 
+static void summary_idle(void)
+{
+    if(ready_queue.count == 0 && running_task == NULL)
+    {
+        summary_print();
+    }
+}
+
+static void request_client_fork(Task *task)
+{
+    task->start_requested = 1;
+    pthread_cond_broadcast(&done_cv);
+
+    while (task->pgid == 0 && !task->task_done && !task->task_cancelled)
+    {
+        pthread_cond_wait(&scheduler_cv, &scheduler_mutex);
+    }
+}
 // lock : self
 int scheduler_start(void)
 {
@@ -333,7 +386,7 @@ int scheduler_start(void)
     int result = pthread_create(&thread, NULL, scheduler_loop, NULL);
     if(result != 0)
     {
-        perror("Failed to create scheduler thread");
+        fprintf(stderr, "Failed to create scheduler thread: %s\n", strerror(result));
         return -1;
     }
 
@@ -343,49 +396,122 @@ int scheduler_start(void)
 }
 int scheduler_submit(Task *task)
 {
+    if (task == NULL)
+    {
+        errno = EINVAL;
+        return -1;
+    }
     //lock the muutex to protect shared variable
     pthread_mutex_loc(&scheduler_mutex);
-    state = TASK_WAITING;
-    turns_taken = 0;
-    task_done = 0;
-    task_cancelled = 0;
-    remaining_ms = burst_ms;
+    task->state = TASK_CREATED;
+    task->turns_taken = 0;
+    task->task_done = 0;
+    task->task_cancelled = 0;
+    task->start_requested = 0;
+    task->pgid = 0;
+    task->next = NULL;
+    task->remaining_ms = task->burst_ms;
 
     //if a program has no estimate or remianing time, set it to the default estimate
-    if (remaining_ms <= 0)
+    if (task->type == TASK_PROGRAM && task->remaining_ms <= 0)
     {
-        remaining_ms = DEFAULT_ESTIMATE_MS;
+        task->remaining_ms = DEFAULT_ESTIMATE_MS;
     }
 
-    arrival_seq = next_arrival_seq++;
-    if (queue->tail == NULL && running_task == NULL)
+    task->arrival_seq = next_arrival_seq++;
+    if (ready_queue.count == 0 && running_task == NULL)
     {
         //start a new batch if the queue was empty and the CPU was idle
         summary_reset(now_ms());
     }
-    queue_push(&ready_queue, task);
-    remaining_ms = running_task->remaining_ms - (now_ms() - turn_start_ms());
 
-    if(do_preempt(task, running_task, remaining_ms) == 1)
+    log_state(task, COLOR_CREATED, "created");
+    queue_push(&ready_queue, task);
+
+    if(running_task != NULL)
     {
-        preempt_requested = 1;
-        pthread_cond_signal(&scheduler_cv); // wake up the scheduler loop to handle preemption
+        long long running_remaining_ms = running_task->remaining_ms - (now_ms() - turn_start_ms);
+
+        if(do_preempt(task, running_task, running_remaining_ms) == 1)
+        {
+            preempt_requested = 1;
+        }
     }
 
+    pthread_cond_signal(&scheduler_cv); // wake up the scheduler loop to handle preemption
+    
     //unlock the mutex after updating shared state
     pthread_mutex_unlock(&scheduler_mutex);
     return 0;
 
 }
+
+int scheduler_wait_start(Task *task)
+{
+    pthread_mutex_lock(&scheduler_mutex);
+
+    while(!task->start_requested && !task->task_cancelled)
+    {
+        pthread_cond_wait(&done_cv, &scheduler_mutex);
+    }
+
+    int result = task->task_cancelled ? -1 : 0;
+
+    pthread_mutex_unlock(&scheduler_mutex);
+    return result;
+}
+void scheduler_task_started(Task *task, pid_t pgid)
+{
+    pthread_mutex_lock(&scheduler_mutex);
+
+    if(pgid > 0)
+    {
+        task->pgid = pgid;
+
+        if(task->task_cancelled)
+        {
+            signal_task(task, SIGKILL);
+        }
+    }
+
+    else {
+        task->pgid = -1;
+        task->task_done = 1;
+    }
+
+    pthread_cond_signal(&scheduler_cv);
+    pthread_mutex_unlock(&scheduler_mutex);
+
+}
+
+void scheduler_task_done(Task *task)
+{
+    pthread_mutex_lock(&scheduler_mutex);
+    task->task_done = 1;
+
+    if(task != running_task && queue_remove(&ready_queue, task))
+    {
+        task->remaining_ms = 0;
+        task->state = TASK_ENDED;
+        log_state(task, COLOR_ENDED, "ended");
+        pthread_cond_broadcast(&done_cv);
+        summary_idle();
+    }
+
+    pthread_cond_broadcast(&scheduler_cv);
+
+    pthread_mutex_unlock(&scheduler_mutex);
+}
+
 void scheduler_wait_complete(Task *task)
 {
     pthread_mutex_lock(scheduler_mutex);
 
-    while(!task->task_done && !task->task_cancelled){
+    while(task->state != TASK_ENDED){
         pthread_cond_wait(&done_cv, &scheduler_mutex);
     }
 
-    pthread_mutex_unlock(scheduler_mutex);
+    pthread_mutex_unlock(&scheduler_mutex);
 
 }
 void scheduler_cancel_client(unsigned int client_id)
@@ -403,30 +529,40 @@ void scheduler_cancel_client(unsigned int client_id)
         if(current->client_id == client_id)
         {
             queue_remove(&ready_queue, current);
+
+            if(current->pgid > 0)
+            {
+                signal_task(current, SIGKILL);
+            }
+
             current->task_cancelled = 1;
             current->state = TASK_ENDED;
+            log_state(current, COLOR_ENDED, "ended");
     
         }
 
-        //Check wheter the current running task belongs to this client
-        if (running_task != NULL && running_task->client_id == client_id)
-        {
-            //Terminate the running task's process group
-            signal_task(running_task SIGKILL);
-            running_task->task_cancelled = 1;
-            preempt_requested = 1;
-        }
-
-        //Wake up any clienr threads waiting for completion
-        pthread_cond_broadcast(&done_cv);
-
-        //wake up the scheduler
-        pthread_cond_signal(&scheduler_cv);
-
-        pthread_mutex_unlock(&scheduler_mutex);
+        current = next;
     }
+
+    //Check wheter the current running task belongs to this client
+    if (running_task != NULL && running_task->client_id == client_id)
+    {
+        //Terminate the running task's process group
+        running_task->task_cancelled = 1;
+        signal_task(running_task, SIGKILL);
+        pthread_cond_signal(&scheduler_cv);
+    }
+
+    //Wake up any clienr threads waiting for completion
+    pthread_cond_broadcast(&done_cv);
+
+    summary_idle();
+
+    pthread_mutex_unlock(&scheduler_mutex);
+    
    
 }
+
 static void *scheduler_loop(void *arg)
 {
     (void)arg; //unused parameter
@@ -457,10 +593,16 @@ static void *scheduler_loop(void *arg)
         turn_start_ms = now_ms();
         preempt_requested = 0;
 
+        if(temp->type == TASK_PROGRAM)
+        {
+            batch_has_program = 1;
+        }
+
         //Start the task or resume it 
         if (temp->turns_taken == 0)
         {
-            //For the first turn, ask the clinet thread to frok the job.
+            log_state(temp, COLOR_STARTED, "started");
+            //For the first turn, ask the client thread to frok the job.
             //The client thread must call setpgid() and save the process group ID of the child to the task ID
             //The replace the client request with the actual first start handshake
 
@@ -469,6 +611,8 @@ static void *scheduler_loop(void *arg)
         }
 
         else {
+            
+            log_state(temp, COLOR_RUNNING, "running");
             //resume the stopeed process
             signal_task(temp, SIGCONT);
         }
@@ -477,9 +621,9 @@ static void *scheduler_loop(void *arg)
         long long q = quantum_for(temp);
         long long slice = q;
 
-        if(q != NO_QUANTUM && temp->remaining_ms < q)
+        if(q != NO_QUANTUM && temp->remaining_ms > 0 && temp->remaining_ms < q)
         {
-            slice = t->remaining_ms;
+            slice = temp->remaining_ms + EXTRA_TIME;
         }
 
         struct timespec timer;
@@ -492,18 +636,23 @@ static void *scheduler_loop(void *arg)
 
         while (!temp->task_done && !temp->task_cancelled && !preempt_requested)
         {
-            int result;
-
+            
             if (q == NO_QUANTUM)
             {
                 //COMMANDS RUN UNTIL COMPLETION OR PREEMPTION
 
-                result = pthread_cond_timedwait(&done_cv,&scheduler_mutex,&timer);
+                pthread_cond_wait(&scheduler_cv, &scheduler_mutex);
             }
 
-            if(result == ETIMEDOUT)
-            {
-                break;
+            else{
+                int result = pthread_cond_timedwait(&scheduler_cv, &scheduler_mutex, &timer);
+            
+
+                if(result == ETIMEDOUT)
+                {
+                    break;
+                }
+
             }
         }
 
@@ -517,9 +666,9 @@ static void *scheduler_loop(void *arg)
 
         if (temp->type == TASK_PROGRAM)
         {
-            temp->remaining_ms -= elapsed_ms;
+            temp->remaining_ms = temp->remaining_ms - elapsed_ms;
 
-            if(temp->remaining_ms < 0)
+            if(temp->remaining_ms < 0 || temp->task_done)
             {
                 temp->remaining_ms = 0;
             }
@@ -529,9 +678,18 @@ static void *scheduler_loop(void *arg)
 
         summary_add(temp->id, now_ms());
 
+        if(temp->type == TASK_PROGRAM)
+        {
+            last_programid = temp->id;
+        }
+
+        running_task = NULL;
+
         if (temp->task_done || temp->task_cancelled)
         {
             temp->state = TASK_ENDED;
+
+            log_state(temp, COLOR_ENDED, "ended");
 
             pthread_cond_broadcast(&done_cv);
         }
@@ -540,21 +698,12 @@ static void *scheduler_loop(void *arg)
             //stop the process until its next turn
             signal_task(temp, SIGSTOP);
             temp->state = TASK_WAITING;
+            log_state(temp, COLOR_WAITING, "waiting");
 
             queue_push(&ready_queue, temp);
         }
 
-        //Remember the last program that ran
-        if (temp->type == TASK_PROGRAM)
-        {
-            last_programid = temp->pgid;
-        }
-
-        //Clear the running task
-        if (ready_queue.head == NULL)
-        {
-            summary_print();
-        }
+        summary_idle();
     }
 
     pthread_mutex_unlock(&scheduler_mutex);
