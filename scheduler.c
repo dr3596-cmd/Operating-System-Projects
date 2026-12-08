@@ -379,7 +379,7 @@ static void summary_print(void)
     
     for (int i=0; i<summary_count; i++)
     {
-        printf("(-P%u,(%lld))", entries[i].task_id, entries[i].at_sec);
+        printf("-P%u-(%lld))", entries[i].task_id, entries[i].at_sec);
     }
 
     printf("%s\n",COLOR_RESET);
@@ -599,7 +599,7 @@ static void *scheduler_loop(void *arg)
         long long q = quantum_for(temp);
         long long slice = q;
 
-        if(q != NO_QUANTUM && temp->remaining_ms > 0 && temp->remaining_ms < q)
+        if(q != NO_QUANTUM && temp->remaining_ms > 0 && temp->remaining_ms <= q)
         {
             slice = temp->remaining_ms + EXTRA_TIME;
         }

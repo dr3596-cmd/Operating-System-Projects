@@ -96,7 +96,7 @@ void *client_session(void *arg)
         int code = task_reap(pid); //collect worker's exit code
 
         //scheduler logs the NEXT task's "running" line as soon as scheduler_task_done() wakes it, so our lines must already be printed
-        log_bytes_sent(client_info, sent+1); //+1 counts the blank separator line the client prints after the output
+        log_bytes_sent(client_info, sent ? sent+1:0); //+1 counts the blank separator line the client prints after the output
         scheduler_task_done(task); //tell the scheduler this task finished
         scheduler_wait_complete(task); //wait until its done with the Task
         free(task);
