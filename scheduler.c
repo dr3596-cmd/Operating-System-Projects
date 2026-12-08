@@ -9,17 +9,24 @@
 #include "scheduler.h"
 #include "log.h" //log_lock()/log_unlock()
 
+/* This program is the implementation of the scheduler; One scehduler simulates a single CPU and combines Round Robin
+(3 s first turn, 7 s later turns) with shortest remaining job first (SRJF)
+
+Shell commands have priority,run in arrival order and are never preempted. A program is never
+given two turns in a row while another program is ready. A newly arrived program preempts
+the running program only if its estimate is strictly smaller tahn the running task's remaining time
+*/
 
 //Scheduling constants
 
-#define FIRST_QUANTUM_MS 3000
-#define NEXT_QUANTUM_MS 7000
-#define NO_QUANTUM -1
+#define FIRST_QUANTUM_MS 3000 // first turn of a program so short jobs finish first
+#define NEXT_QUANTUM_MS 7000 //subsequent turns after a first turn stops early by preemption
+#define NO_QUANTUM -1 //shell commands; no time limit because they run to completion
 
-#define EXTRA_TIME 500
-#define SUMMARY_MAX 256 //maximum turn records per batch 
+#define EXTRA_TIME 500 // extra time on a task's expected last turn
+#define SUMMARY_MAX 256 //maximum turn records per batch; extra records are dropped
 
-//Log colors
+//Log colors for demo outputs (in testing)
 #define COLOR_CREATED   "\033[34m"   // blue
 #define COLOR_STARTED  "\033[32m"   // started / running; green
 #define COLOR_WAITING "\033[33m"   // yellow
@@ -28,57 +35,61 @@
 #define COLOR_RESET  "\033[0m" 
 #define COLOR_RUNNING "\033[36m" //cyan
 
+//the strcuture of the waiting queue, kept in arrival order; the scheduler can choose from anywhere 
 typedef struct {
-    Task *head;
-    Task *tail;
-    size_t count;
+    Task *head; //oldest task which is NULL when empty
+    Task *tail; //newest task
+    size_t count; //number of queue tasks
 } TaskQueue;
 
 //EXECUTION SUMMAY PROVIDE ONE RECORD PER FINISHED TURN
 typedef struct {
-    unsigned int task_id;
-    long long at_sec;
+    unsigned int task_id; //task that give up the CPU
+    long long at_sec; //seconds since the batch started when it got interrupted
 }SummaryEntry;
 
 
 //Global variables; all protected by scheduler_mutex
 static pthread_mutex_t scheduler_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t scheduler_cv = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t scheduler_cv = PTHREAD_COND_INITIALIZER; //the scheduler thread waits here; new task
+//preemption, task ended,...
+static pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER; //client threads wait here; first turn granted, task ended
 
-//task bookkeeping
+//Task bookkeeping
 
 static TaskQueue ready_queue = {NULL, NULL, 0};
 
-static Task *running_task = NULL;
+static Task *running_task = NULL; //task holding the CPU, NULL when idle
 
-static long long turn_start_ms = 0;
+static long long turn_start_ms = 0; //now_ms() when the running task's turn began
 
-static int preempt_requested = 0;
+static int preempt_requested = 0; //set by the scheduler_submit() function when the running program must give up the CPU right away
 
-static unsigned int last_programid = 0;
+static unsigned int last_programid = 0; 
 
 static unsigned long next_arrival_seq = 0;
 
 static SummaryEntry entries[SUMMARY_MAX];
 static int summary_count = 0;
 static long long batch_start_ms = 0;
-static int batch_active = 0;
+static int batch_active = 0; //1 while a batch of tasks is being executed
 static int batch_has_program = 0;
 
 // LOCK RULES:
 // lock : caller ; callermust already hold the scheduler mutex
 // lock : none ; the function touches no shared state (has only its arguments)
 
-static void *scheduler_loop(void *arg);
+static void *scheduler_loop(void *arg); //scheduler loop function prototype
+
+
 // Scheduler Queue Management Functions
 
 // lock : caller
-//Add a new task to the queue in the scheduler
+//Add a new task at the tail of the queue in the scheduler, so arrival order is preserved
 static void queue_push(TaskQueue *queue, Task *task)
 {
     task->next = NULL;
-    if (queue->tail == NULL){
+    if (queue->tail == NULL){ //for empty queue; the task is both head and tail
         queue->head = task;
         queue->tail = task;
     }
@@ -91,6 +102,8 @@ static void queue_push(TaskQueue *queue, Task *task)
    
 }
 
+//Unlink one specific task from anywhere in the queue (head, middle or tail)
+// The function returns 1 if the task was found and removed, 0 if it was not in the queue
 //remove a task once it is its turn to be completed
 static int queue_remove(TaskQueue *queue, Task *task)
 {
@@ -124,7 +137,7 @@ static int queue_remove(TaskQueue *queue, Task *task)
         queue->tail = prev;
     }
 
-    current->next == NULL;
+    current->next = NULL; // a removed task keeps no link in the queue
 
     //update the queue count
     queue->count--;
@@ -133,6 +146,15 @@ static int queue_remove(TaskQueue *queue, Task *task)
 }
 
 // Scheduler Task selection
+
+// Choose the next task to run withput removing it from the queue;
+//The oldest shell command i.e smallest arrival_seq always come first
+//Otherwise the program with the shortest remaining time is chosen, skipping the progra, that has the
+//last program turn; we follow arrival order for this
+
+//Else, the last-run program mainly if it is the only program ready is run.
+
+//NULL is returned only if the queue is empty 
 static Task *pick_next_task(const TaskQueue *queue, unsigned int last_programid)
 {
     Task *old_cmd = NULL;
@@ -179,7 +201,7 @@ static Task *pick_next_task(const TaskQueue *queue, unsigned int last_programid)
         return old_cmd;
     }
 
-    //priority 2; Best prgram ; SRJF, avoiding back-to-back execution
+    //priority 2; Best program ; SRJF, avoiding back-to-back execution
     if (best != NULL)
     {
         return best;
@@ -220,10 +242,11 @@ static int do_preempt(const Task *new_task, const Task *running, long long runni
         }
     }
 
-    return 0;
+    return 0;//equal or larger estimates waits
 
 }
 
+//Length of the task's next turn in milliseconds
 static long long quantum_for(const Task *task)
 {
     if (task->type == TASK_COMMAND)
@@ -231,13 +254,14 @@ static long long quantum_for(const Task *task)
         return NO_QUANTUM;
     }
 
-    //first execution gets longer quantum 
+    //first execution gets shorter quantum 
     if(task->turns_taken == 0)
     {
         return FIRST_QUANTUM_MS;
     }
 
-    //following executons get the shorter quantum 
+    //following executons get the longer quantum; a first cut short by preemption still counts as a turn, so 
+    //the longer quantum after an interrupted first turn rule is followed 
     else {
         return NEXT_QUANTUM_MS;
     }
@@ -245,6 +269,8 @@ static long long quantum_for(const Task *task)
 }
 
 //TIMIMG FUNCTIONS 
+
+//current time in milliseconds from CLOCK_MONOTONIC; used to measure how ling a turn lasted
 static long long now_ms(void)
 {
     struct timespec timer; 
@@ -253,6 +279,8 @@ static long long now_ms(void)
 
 }
 
+//Absolute time "now+ms" for pthread_cond_timewait(); the condition varibale uses its default
+// sung CLOCK_REALTIME ensures the deadline is built from the same clock
 static void deadline_after (struct timespec *deadline, long long ms)
 {
     clock_gettime(CLOCK_REALTIME, deadline);
@@ -267,6 +295,7 @@ static void deadline_after (struct timespec *deadline, long long ms)
 
 }
 
+//Remaining time in seconds for the log
 static int remaining_sec (const Task *task)
 {
     if(task->type == TASK_COMMAND)
@@ -283,18 +312,20 @@ static int remaining_sec (const Task *task)
 
 }
 
+//Send sig to the task's whole process group (-pgid), so the worker and the real program receive it
+//this function returns 0 if sent, or if the group already exited (ESRCH: normal race, -1 otherwise)
 static int signal_task (const Task *task, int sig)
 {
     if (task->pgid <= 0)
     {
-        errno = ESRCH; //if the process group doesn;t exist
+        errno = ESRCH; //if the process group doesn't exist (not forked yet, or fork failed)
         return -1;
     }
 
     //SEND THE SIGNAL TO THE ENTIRE PROCESS GROUP 
     if(kill (-task->pgid, sig)==-1)
     {
-        if(errno = ESRCH)
+        if(errno == ESRCH) //if the process exited just before the signal there is nothing to pause/kill
         {
             return 0;
         }
@@ -369,16 +400,6 @@ static void summary_idle(void)
     }
 }
 
-static void request_client_fork(Task *task)
-{
-    task->start_requested = 1;
-    pthread_cond_broadcast(&done_cv);
-
-    while (task->pgid == 0 && !task->task_done && !task->task_cancelled)
-    {
-        pthread_cond_wait(&scheduler_cv, &scheduler_mutex);
-    }
-}
 // lock : self
 int scheduler_start(void)
 {
@@ -402,13 +423,11 @@ int scheduler_submit(Task *task)
         return -1;
     }
     //lock the muutex to protect shared variable
-    pthread_mutex_loc(&scheduler_mutex);
+    pthread_mutex_lock(&scheduler_mutex);
     task->state = TASK_CREATED;
     task->turns_taken = 0;
     task->task_done = 0;
     task->task_cancelled = 0;
-    task->start_requested = 0;
-    task->pgid = 0;
     task->next = NULL;
     task->remaining_ms = task->burst_ms;
 
@@ -446,44 +465,6 @@ int scheduler_submit(Task *task)
 
 }
 
-int scheduler_wait_start(Task *task)
-{
-    pthread_mutex_lock(&scheduler_mutex);
-
-    while(!task->start_requested && !task->task_cancelled)
-    {
-        pthread_cond_wait(&done_cv, &scheduler_mutex);
-    }
-
-    int result = task->task_cancelled ? -1 : 0;
-
-    pthread_mutex_unlock(&scheduler_mutex);
-    return result;
-}
-void scheduler_task_started(Task *task, pid_t pgid)
-{
-    pthread_mutex_lock(&scheduler_mutex);
-
-    if(pgid > 0)
-    {
-        task->pgid = pgid;
-
-        if(task->task_cancelled)
-        {
-            signal_task(task, SIGKILL);
-        }
-    }
-
-    else {
-        task->pgid = -1;
-        task->task_done = 1;
-    }
-
-    pthread_cond_signal(&scheduler_cv);
-    pthread_mutex_unlock(&scheduler_mutex);
-
-}
-
 void scheduler_task_done(Task *task)
 {
     pthread_mutex_lock(&scheduler_mutex);
@@ -505,7 +486,7 @@ void scheduler_task_done(Task *task)
 
 void scheduler_wait_complete(Task *task)
 {
-    pthread_mutex_lock(scheduler_mutex);
+    pthread_mutex_lock(&scheduler_mutex);
 
     while(task->state != TASK_ENDED){
         pthread_cond_wait(&done_cv, &scheduler_mutex);
@@ -589,7 +570,7 @@ static void *scheduler_loop(void *arg)
 
         //mark this task as running
         running_task = temp;
-        state = TASK_RUNNING;
+        temp->state = TASK_RUNNING;
         turn_start_ms = now_ms();
         preempt_requested = 0;
 
@@ -602,11 +583,8 @@ static void *scheduler_loop(void *arg)
         if (temp->turns_taken == 0)
         {
             log_state(temp, COLOR_STARTED, "started");
-            //For the first turn, ask the client thread to frok the job.
-            //The client thread must call setpgid() and save the process group ID of the child to the task ID
-            //The replace the client request with the actual first start handshake
-
-            request_client_fork(temp);
+            //resume the process client thread already created and stopped
+            signal_task(temp, SIGCONT);
 
         }
 
@@ -676,7 +654,7 @@ static void *scheduler_loop(void *arg)
 
         temp->turns_taken++;
 
-        summary_add(temp->id, now_ms());
+        summary_add(temp->client_id, now_ms());
 
         if(temp->type == TASK_PROGRAM)
         {
