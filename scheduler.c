@@ -337,6 +337,8 @@ static int signal_task (const Task *task, int sig)
 
 }
 
+//Print one state line in the sample format : "(5)--- running(9)" when states are changed
+//the changes hsiuld be logged
 static void log_state(const Task *task, const char *color, const char *state)
 {
     log_lock();
@@ -345,6 +347,7 @@ static void log_state(const Task *task, const char *color, const char *state)
     log_unlock();
 }
 
+//Start a summary btach; start_ms becomes elasped time 0
 static void summary_reset(long long start_ms)
 {
     summary_count = 0;
@@ -353,6 +356,8 @@ static void summary_reset(long long start_ms)
     batch_has_program = 0;
 
 }
+
+//record that task_id gave up the CPU time at_ms
 static void summary_add (unsigned int task_id, long long at_ms)
 {
     if (summary_count >= SUMMARY_MAX) // IF THE TABLE IS FULL, drop the record
@@ -365,6 +370,8 @@ static void summary_add (unsigned int task_id, long long at_ms)
     summary_count++;  
 
 }
+
+//Print the summary lines once all submitted tasks are done and reset it after
 static void summary_print(void)
 {
     //if there is nothing to print:
@@ -392,6 +399,7 @@ static void summary_print(void)
 
 }
 
+//Print the summary if the scheudler just becomae idle i.e., nothing is queued 
 static void summary_idle(void)
 {
     if(ready_queue.count == 0 && running_task == NULL)
@@ -401,6 +409,8 @@ static void summary_idle(void)
 }
 
 // lock : self
+//Create the scheduler threads which call the scheduler loop to complete scheduling tasks
+//Once all threads are done, they are detached from the scheduler
 int scheduler_start(void)
 {
     pthread_t thread;
@@ -415,6 +425,10 @@ int scheduler_start(void)
     return 0;
 
 }
+
+//thsi function carries out the handling of tasks done by the scheduler; it defines what should be done
+//when the programs are being started and run, by managing which program goes first, teh rules for preemption 
+//and hwo the remaining time isbutilized to order program execution around
 int scheduler_submit(Task *task)
 {
     if (task == NULL)
@@ -422,7 +436,7 @@ int scheduler_submit(Task *task)
         errno = EINVAL;
         return -1;
     }
-    //lock the muutex to protect shared variable
+    //lock the mutex to protect shared variable
     pthread_mutex_lock(&scheduler_mutex);
     task->state = TASK_CREATED;
     task->turns_taken = 0;
@@ -464,7 +478,10 @@ int scheduler_submit(Task *task)
     return 0;
 
 }
-
+//This function called by the client thread after waitpid(); the task's process has exited.
+//Locks, sets task_done to to 1, broadcats,a nd unlocks. The boradcast goes to scheduler_cv, the condition
+//varibale the scheduker thread waits on, so it ends the running turn immediately. 
+//broadcasting only done_cv would wake client threads onlu, not the scheduler which would keep the CPU "busy" until the quantum expired, or forever a command
 void scheduler_task_done(Task *task)
 {
     pthread_mutex_lock(&scheduler_mutex);
@@ -483,11 +500,12 @@ void scheduler_task_done(Task *task)
 
     pthread_mutex_unlock(&scheduler_mutex);
 }
-
+// This functions defines what the scheudler waits fir before all its runs can be marked complete
 void scheduler_wait_complete(Task *task)
 {
     pthread_mutex_lock(&scheduler_mutex);
 
+    //we do wait until TASK_ENDED so that all pointers are freed by the time the scheduler finishes its bookkeeping
     while(task->state != TASK_ENDED){
         pthread_cond_wait(&done_cv, &scheduler_mutex);
     }
@@ -495,6 +513,14 @@ void scheduler_wait_complete(Task *task)
     pthread_mutex_unlock(&scheduler_mutex);
 
 }
+
+//This function is aclled by a client thread when its client disconnects. Removes every task this client still has
+//in the ready queue, kills each one's process group with SIGKILL (this works even on stopped processes), and marks it as cancelled and ended.
+//If thsi client's task is the one running right now, it kills that process and wakes the scheduler's loop
+//which then ends the turn and records the task as ended. 
+
+//finally it wakes every thread blocked in scheduler_wait_complete() so they can release
+//their tasks, and prints the execution summary if no work is left
 void scheduler_cancel_client(unsigned int client_id)
 {
     pthread_mutex_lock(&scheduler_mutex);
@@ -544,6 +570,14 @@ void scheduler_cancel_client(unsigned int client_id)
    
 }
 
+//This defiens the scheduler thread operations; the schduler thread runs for the server's whole lifetime. Each pass through the loop is one execution turn 
+//which includes wiating fir a reasy task, choosing one with pick_next_task(), then resume its process group with SIGCONT
+//Shell commands run until they finish; programs run until they finish, use up their quantum (quantum_for()),
+//or are preempted by scheduler_submit(). After the turn, ot updates the task's remaining time and records the turn in 
+//the execution summary. A finished or cancelled task is marked ended and its client thread is woken. 
+
+//An unfinished task is paused with SIGSTOP and put back in the queue. When the queue and the CPU are both idle, ir pirnts the
+//execution summary
 static void *scheduler_loop(void *arg)
 {
     (void)arg; //unused parameter
